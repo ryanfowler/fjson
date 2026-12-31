@@ -2,7 +2,7 @@
 
 use std::fmt::{Error, Write};
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     ast::{ArrayValue, Comment, Metadata, ObjectValue, Root, Value, ValueToken},
@@ -11,12 +11,14 @@ use crate::{
 };
 
 /// Options represents the customizations that can be made when formatting.
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Options<'a> {
     indent: &'a str,
     line_length: usize,
     max_object_pairs_per_line: usize,
     max_array_values_per_line: usize,
+    trailing_commas: bool,
+    final_newline: bool,
 }
 
 impl Default for Options<'_> {
@@ -26,11 +28,18 @@ impl Default for Options<'_> {
             line_length: 80,
             max_object_pairs_per_line: 1,
             max_array_values_per_line: 4,
+            trailing_commas: false,
+            final_newline: true,
         }
     }
 }
 
 impl<'a> Options<'a> {
+    /// Creates a new `Options` with default settings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Sets the indent to the provided string. The default is two spaces.
     pub fn with_indent(self, s: &'a str) -> Self {
         Self { indent: s, ..self }
@@ -62,6 +71,34 @@ impl<'a> Options<'a> {
             ..self
         }
     }
+
+    /// Sets whether to include a trailing comma on the last value in multi-line
+    /// objects and arrays. The default is `false`.
+    pub fn with_trailing_commas(self, trailing_commas: bool) -> Self {
+        Self {
+            trailing_commas,
+            ..self
+        }
+    }
+
+    /// Sets whether to include a trailing newline at the end of the output. The
+    /// default is `true`.
+    pub fn with_final_newline(self, final_newline: bool) -> Self {
+        Self {
+            final_newline,
+            ..self
+        }
+    }
+}
+
+/// Computes the display width of a string, using a fast path for printable
+/// ASCII strings.
+fn display_width(s: &str) -> usize {
+    if s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        s.len()
+    } else {
+        s.width()
+    }
 }
 
 /// Serializes/formats the provided JSON [Root] value to the writer as "jsonc".
@@ -80,6 +117,7 @@ pub fn write_jsonc_opts<W: Write>(w: &mut W, root: &Root, opts: &Options) -> Res
     let mut ctx = Context {
         w,
         current_line_width: 0,
+        indent_width: display_width(opts.indent),
         opts: *opts,
     };
     for meta in &root.meta_above {
@@ -89,15 +127,19 @@ pub fn write_jsonc_opts<W: Write>(w: &mut W, root: &Root, opts: &Options) -> Res
     ctx.write_value(&root.value.token, 0, false)?;
     ctx.write_comments(&root.value.comments)?;
     for meta in &root.meta_below {
+        ctx.write_newline()?;
         ctx.write_metadata(meta)?;
+    }
+    if opts.final_newline {
         ctx.write_newline()?;
     }
-    ctx.write_newline()
+    Ok(())
 }
 
 struct Context<'a, W: Write> {
     w: &'a mut W,
     current_line_width: usize,
+    indent_width: usize,
     opts: Options<'a>,
 }
 
@@ -112,9 +154,9 @@ impl<'a, W: Write> Context<'a, W> {
             ValueToken::Object(vals) => self.write_json_object(vals, indent, allow_sameline),
             ValueToken::Array(vals) => self.write_json_array(vals, indent, allow_sameline),
             ValueToken::String(v) => self.write_json_string(v),
-            ValueToken::Number(v) => self.write_str(v),
+            ValueToken::Number(v) => self.write_ascii_str(v),
             ValueToken::Bool(v) => self.write_json_bool(*v),
-            ValueToken::Null => self.write_str("null"),
+            ValueToken::Null => self.write_ascii_str("null"),
         }
     }
 
@@ -130,11 +172,14 @@ impl<'a, W: Write> Context<'a, W> {
             && self
                 .can_fit_object(vals, self.opts.line_length - self.current_line_width())
                 .is_some();
+        let last_val_idx = vals
+            .iter()
+            .rposition(|v| matches!(v, ObjectValue::KeyVal(_, _)));
 
-        self.write_char('{')?;
+        self.write_ascii_char('{')?;
         for (i, val) in vals.iter().enumerate() {
             if same_line {
-                self.write_char(' ')?;
+                self.write_ascii_char(' ')?;
             } else {
                 self.write_newline()?;
                 match val {
@@ -145,10 +190,11 @@ impl<'a, W: Write> Context<'a, W> {
             match val {
                 ObjectValue::KeyVal(k, v) => {
                     self.write_json_string(k)?;
-                    self.write_str(": ")?;
+                    self.write_ascii_str(": ")?;
                     self.write_value(&v.token, indent + 1, true)?;
-                    if i < length - 1 {
-                        self.write_char(',')?;
+                    let is_last = Some(i) == last_val_idx;
+                    if !is_last || (self.opts.trailing_commas && !same_line) {
+                        self.write_ascii_char(',')?;
                     }
                     self.write_comments(&v.comments)?;
                 }
@@ -157,13 +203,13 @@ impl<'a, W: Write> Context<'a, W> {
         }
         if length > 0 {
             if same_line {
-                self.write_char(' ')?;
+                self.write_ascii_char(' ')?;
             } else {
                 self.write_newline()?;
                 self.write_indent(indent)?;
             }
         }
-        self.write_char('}')
+        self.write_ascii_char('}')
     }
 
     fn write_json_array(
@@ -178,12 +224,15 @@ impl<'a, W: Write> Context<'a, W> {
             && self
                 .can_fit_array(vals, self.opts.line_length - self.current_line_width())
                 .is_some();
+        let last_val_idx = vals
+            .iter()
+            .rposition(|v| matches!(v, ArrayValue::ArrayVal(_)));
 
-        self.write_char('[')?;
+        self.write_ascii_char('[')?;
         for (i, val) in vals.iter().enumerate() {
             if same_line {
                 if i > 0 {
-                    self.write_char(' ')?;
+                    self.write_ascii_char(' ')?;
                 }
             } else {
                 self.write_newline()?;
@@ -195,8 +244,9 @@ impl<'a, W: Write> Context<'a, W> {
             match val {
                 ArrayValue::ArrayVal(v) => {
                     self.write_value(&v.token, indent + 1, true)?;
-                    if i < length - 1 {
-                        self.write_char(',')?;
+                    let is_last = Some(i) == last_val_idx;
+                    if !is_last || (self.opts.trailing_commas && !same_line) {
+                        self.write_ascii_char(',')?;
                     }
                     self.write_comments(&v.comments)?;
                 }
@@ -207,14 +257,14 @@ impl<'a, W: Write> Context<'a, W> {
             self.write_newline()?;
             self.write_indent(indent)?;
         }
-        self.write_char(']')
+        self.write_ascii_char(']')
     }
 
     fn write_json_bool(&mut self, v: bool) -> Result<(), Error> {
         if v {
-            self.write_str("true")
+            self.write_ascii_str("true")
         } else {
-            self.write_str("false")
+            self.write_ascii_str("false")
         }
     }
 
@@ -231,7 +281,7 @@ impl<'a, W: Write> Context<'a, W> {
 
     fn write_comments(&mut self, cs: &[Comment]) -> Result<(), Error> {
         for comment in cs {
-            self.write_char(' ')?;
+            self.write_ascii_char(' ')?;
             self.write_comment(comment)?;
         }
         Ok(())
@@ -240,76 +290,73 @@ impl<'a, W: Write> Context<'a, W> {
     fn write_comment(&mut self, comment: &Comment) -> Result<(), Error> {
         match comment {
             Comment::Block(c) => {
-                self.write_str("/*")?;
-                self.write_str(c)?;
+                self.write_ascii_str("/*")?;
                 if let Some(i) = c.rfind('\n') {
-                    // If the block comment contains newlines, adjust the
-                    // internal value of chars written for the current line.
-                    self.current_line_width = c[(i + 1)..].width();
+                    // If the block comment contains newlines, write directly
+                    // and set the line width from only the final line.
+                    self.w.write_str(c)?;
+                    self.current_line_width = display_width(&c[(i + 1)..]);
+                } else {
+                    self.write_str(c)?;
                 }
-                self.write_str("*/")
+                self.write_ascii_str("*/")
             }
             Comment::Line(c) => {
-                self.write_str("//")?;
+                self.write_ascii_str("//")?;
                 self.write_str(c)
             }
         }
     }
 
     fn write_json_string(&mut self, s: &str) -> Result<(), Error> {
-        self.write_char('"')?;
+        self.write_ascii_char('"')?;
         self.write_str(s)?;
-        self.write_char('"')
+        self.write_ascii_char('"')
     }
 
     fn write_indent(&mut self, n: usize) -> Result<(), Error> {
         for _ in 0..n {
-            self.write_str(self.opts.indent)?;
+            self.w.write_str(self.opts.indent)?;
         }
+        self.current_line_width += n * self.indent_width;
         Ok(())
     }
 
     fn write_str(&mut self, s: &str) -> Result<(), Error> {
         self.w.write_str(s)?;
-        self.current_line_width += s.width();
+        self.current_line_width += display_width(s);
+        Ok(())
+    }
+
+    fn write_ascii_str(&mut self, s: &str) -> Result<(), Error> {
+        debug_assert!(s.bytes().all(|b| (0x20..=0x7E).contains(&b)));
+        self.w.write_str(s)?;
+        self.current_line_width += s.len();
         Ok(())
     }
 
     fn write_newline(&mut self) -> Result<(), Error> {
-        self.write_char('\n')?;
+        self.w.write_char('\n')?;
         self.current_line_width = 0;
         Ok(())
     }
 
-    fn write_char(&mut self, c: char) -> Result<(), Error> {
+    fn write_ascii_char(&mut self, c: char) -> Result<(), Error> {
+        debug_assert!(c.is_ascii() && !c.is_ascii_control());
         self.w.write_char(c)?;
-        // Control characters have no display width (width() returns None);
-        // treat them as 0 columns.
-        self.current_line_width += c.width().unwrap_or(0);
+        self.current_line_width += 1;
         Ok(())
     }
 
     fn can_fit_value(&self, val: &ValueToken, space: usize) -> Option<usize> {
-        let remaining = space as i64;
-        let remaining = match val {
-            ValueToken::Object(v) => return self.can_fit_object(v, space),
-            ValueToken::Array(v) => return self.can_fit_array(v, space),
-            ValueToken::String(v) => remaining - (2 + v.width() as i64),
-            ValueToken::Number(v) => remaining - v.len() as i64,
-            ValueToken::Bool(v) => {
-                if *v {
-                    remaining - 4
-                } else {
-                    remaining - 5
-                }
-            }
-            ValueToken::Null => remaining - 4,
+        let width = match val {
+            ValueToken::Object(_) | ValueToken::Array(_) => return None,
+            ValueToken::String(v) => 2usize.checked_add(display_width(v))?,
+            ValueToken::Number(v) => v.len(),
+            ValueToken::Bool(true) | ValueToken::Null => 4,
+            ValueToken::Bool(false) => 5,
         };
-        if remaining >= 0 {
-            Some(remaining as usize)
-        } else {
-            None
-        }
+        space.checked_sub(width)
     }
 
     fn can_fit_object(&self, vals: &[ObjectValue], space: usize) -> Option<usize> {
@@ -318,13 +365,11 @@ impl<'a, W: Write> Context<'a, W> {
             return None;
         }
 
-        let mut remaining = (space as i64) - 2; // For object start/close.
-        if !vals.is_empty() {
+        let mut remaining = space.checked_sub(2)?; // For object start/close.
+        if num_vals > 0 {
             // Object padding + (key quotes + colon + padding) * values + (comma + padding) * (values - 1).
-            remaining -= 2 + 4 * num_vals as i64 + 2 * (num_vals as i64 - 1);
-        }
-        if remaining < 0 {
-            return None;
+            let overhead = num_vals.checked_mul(6)?;
+            remaining = remaining.checked_sub(overhead)?;
         }
         for val in vals {
             match val {
@@ -333,28 +378,13 @@ impl<'a, W: Write> Context<'a, W> {
                     if !v.comments.is_empty() {
                         return None;
                     }
-                    remaining -= k.width() as i64;
-                    if remaining < 0 {
-                        return None;
-                    }
-                    match v.token {
-                        ValueToken::Array(_) => return None,
-                        ValueToken::Object(_) => return None,
-                        _ => {}
-                    }
-                    {
-                        let size = self.can_fit_value(&v.token, remaining as usize)?;
-                        remaining = size as i64;
-                    }
+                    remaining = remaining.checked_sub(display_width(k))?;
+                    remaining = self.can_fit_value(&v.token, remaining)?;
                 }
             }
         }
 
-        if remaining >= 0 {
-            Some(remaining as usize)
-        } else {
-            None
-        }
+        Some(remaining)
     }
 
     fn can_fit_array(&self, vals: &[ArrayValue], space: usize) -> Option<usize> {
@@ -363,13 +393,11 @@ impl<'a, W: Write> Context<'a, W> {
             return None;
         }
 
-        let mut remaining = (space as i64) - 2; // For array start/close.
-        if !vals.is_empty() {
+        let mut remaining = space.checked_sub(2)?; // For array start/close.
+        if num_vals > 0 {
             // (comma + padding) * (values - 1).
-            remaining -= 2 * (num_vals as i64 - 1);
-        }
-        if remaining < 0 {
-            return None;
+            let overhead = (num_vals - 1).checked_mul(2)?;
+            remaining = remaining.checked_sub(overhead)?;
         }
         for val in vals {
             match val {
@@ -378,24 +406,12 @@ impl<'a, W: Write> Context<'a, W> {
                     if !v.comments.is_empty() {
                         return None;
                     }
-                    match v.token {
-                        ValueToken::Array(_) => return None,
-                        ValueToken::Object(_) => return None,
-                        _ => {}
-                    }
-                    {
-                        let size = self.can_fit_value(&v.token, remaining as usize)?;
-                        remaining = size as i64;
-                    }
+                    remaining = self.can_fit_value(&v.token, remaining)?;
                 }
             }
         }
 
-        if remaining >= 0 {
-            Some(remaining as usize)
-        } else {
-            None
-        }
+        Some(remaining)
     }
 }
 
@@ -677,5 +693,205 @@ mod tests {
         let mut output2 = String::new();
         write_jsonc(&mut output2, &root2).unwrap();
         assert_eq!(output, output2);
+    }
+
+    fn format_with_opts(input: &str, opts: &Options) -> String {
+        let root = parse(input).unwrap();
+        let mut out = String::new();
+        write_jsonc_opts(&mut out, &root, opts).unwrap();
+        out
+    }
+
+    #[test]
+    fn test_meta_below_comments() {
+        let cases = [
+            ("{}\n// below", "{}\n// below\n"),
+            ("{} // same\n// below", "{} // same\n// below\n"),
+            ("{}\n\n// below\n// second", "{}\n\n// below\n// second\n"),
+            (
+                "{} // same\n\n/* block\ncomment */",
+                "{} // same\n\n/* block\ncomment */\n",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let out = format_with_opts(input, &Options::default());
+            assert_eq!(out, expected, "input: {input:?}");
+
+            // Idempotent round-trip.
+            let out2 = format_with_opts(&out, &Options::default());
+            assert_eq!(out2, out, "round-trip failed for input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn test_trailing_comments_no_spurious_comma() {
+        let obj_input = r#"{
+  "a": 1,
+  "b": 2
+  // trailing comment
+}"#;
+        let obj_expected = "{\n  \"a\": 1,\n  \"b\": 2\n  // trailing comment\n}\n";
+        let out = format_with_opts(obj_input, &Options::default());
+        assert_eq!(out, obj_expected);
+        assert_eq!(format_with_opts(&out, &Options::default()), out);
+
+        let arr_input = r#"[
+  1,
+  2
+  // trailing comment
+]"#;
+        let arr_expected = "[\n  1,\n  2\n  // trailing comment\n]\n";
+        let out = format_with_opts(arr_input, &Options::default());
+        assert_eq!(out, arr_expected);
+        assert_eq!(format_with_opts(&out, &Options::default()), out);
+
+        // Trailing blank line + comment inside object/array.
+        let obj_blank = "{\n  \"a\": 1,\n\n  // trailing\n}";
+        let obj_blank_expected = "{\n  \"a\": 1\n\n  // trailing\n}\n";
+        let out = format_with_opts(obj_blank, &Options::default());
+        assert_eq!(out, obj_blank_expected);
+        assert_eq!(format_with_opts(&out, &Options::default()), out);
+
+        // Comment-only object and array.
+        let comment_only_obj = "{\n  // only comment\n}";
+        let out = format_with_opts(comment_only_obj, &Options::default());
+        assert_eq!(out, "{\n  // only comment\n}\n");
+        assert_eq!(format_with_opts(&out, &Options::default()), out);
+
+        let comment_only_arr = "[\n  // only comment\n]";
+        let out = format_with_opts(comment_only_arr, &Options::default());
+        assert_eq!(out, "[\n  // only comment\n]\n");
+        assert_eq!(format_with_opts(&out, &Options::default()), out);
+    }
+
+    #[test]
+    fn test_with_trailing_commas() {
+        let opts = Options::new().with_trailing_commas(true);
+
+        // Multi-line object and array include trailing commas, while single-line
+        // nested objects/arrays and empty containers do not.
+        let input = r#"{
+  "single_obj": {"a": 1},
+  "single_arr": [1, 2, 3],
+  "empty_obj": {},
+  "empty_arr": [],
+  "multi_arr": [
+    1,
+    2
+    // trailing comment
+  ],
+  "multi_obj": {
+    "x": 1,
+    "y": 2
+    // trailing comment
+  }
+}"#;
+        let expected = r#"{
+  "single_obj": { "a": 1 },
+  "single_arr": [1, 2, 3],
+  "empty_obj": {},
+  "empty_arr": [],
+  "multi_arr": [
+    1,
+    2,
+    // trailing comment
+  ],
+  "multi_obj": {
+    "x": 1,
+    "y": 2,
+    // trailing comment
+  },
+}
+"#;
+        let out = format_with_opts(input, &opts);
+        assert_eq!(out, expected);
+        assert_eq!(format_with_opts(&out, &opts), out);
+    }
+
+    #[test]
+    fn test_with_final_newline_false() {
+        let opts = Options::new().with_final_newline(false);
+
+        let cases = [
+            ("{}", "{}"),
+            ("{} // same", "{} // same"),
+            ("{}\n// below", "{}\n// below"),
+            ("{} // same\n// below", "{} // same\n// below"),
+            ("{}\n\n// below", "{}\n\n// below"),
+            ("// above\n{}", "// above\n{}"),
+        ];
+
+        for (input, expected) in cases {
+            let out = format_with_opts(input, &opts);
+            assert_eq!(out, expected, "input: {input:?}");
+            assert_eq!(format_with_opts(&out, &opts), out);
+        }
+    }
+
+    #[test]
+    fn test_with_line_length_usize_max() {
+        let opts = Options::new()
+            .with_line_length(usize::MAX)
+            .with_max_object_pairs_per_line(2)
+            .with_max_array_values_per_line(4);
+
+        let input = r#"{"obj": {"a": 1, "b": 2}, "arr": [1, 2, 3, 4]}"#;
+        let expected = "{\n  \"obj\": { \"a\": 1, \"b\": 2 },\n  \"arr\": [1, 2, 3, 4]\n}\n";
+        let out = format_with_opts(input, &opts);
+        assert_eq!(out, expected);
+        assert_eq!(format_with_opts(&out, &opts), out);
+    }
+
+    #[test]
+    fn test_options_customization() {
+        assert_eq!(Options::new(), Options::default());
+        assert_ne!(Options::new(), Options::new().with_indent("\t"));
+        assert_ne!(Options::new(), Options::new().with_trailing_commas(true));
+        assert_ne!(Options::new(), Options::new().with_final_newline(false));
+
+        let input = r#"{"obj": {"a": 1, "b": 2}, "arr": [1, 2, 3]}"#;
+
+        // Custom indent (4 spaces).
+        let opts_indent = Options::new().with_indent("    ");
+        let out_indent = format_with_opts(input, &opts_indent);
+        assert_eq!(
+            out_indent,
+            "{\n    \"obj\": {\n        \"a\": 1,\n        \"b\": 2\n    },\n    \"arr\": [1, 2, 3]\n}\n"
+        );
+
+        // max_object_pairs_per_line = 2 allows inner object on one line;
+        // max_array_values_per_line = 2 forces 3-element array onto multiple lines.
+        let opts_limits = Options::new()
+            .with_max_object_pairs_per_line(2)
+            .with_max_array_values_per_line(2);
+        let out_limits = format_with_opts(input, &opts_limits);
+        assert_eq!(
+            out_limits,
+            "{\n  \"obj\": { \"a\": 1, \"b\": 2 },\n  \"arr\": [\n    1,\n    2,\n    3\n  ]\n}\n"
+        );
+    }
+
+    #[test]
+    fn test_display_width_matches_unicode_width() {
+        for b in 0u8..=127u8 {
+            let buf = [b];
+            let s = std::str::from_utf8(&buf).unwrap();
+            assert_eq!(
+                display_width(s),
+                s.width(),
+                "mismatch for ASCII byte 0x{b:02X}"
+            );
+        }
+        for s in [
+            "",
+            "hello world",
+            "a\tb\nc",
+            "中文测试",
+            "a\u{200B}b",
+            "🎉🔥",
+        ] {
+            assert_eq!(display_width(s), s.width(), "mismatch for {s:?}");
+        }
     }
 }
