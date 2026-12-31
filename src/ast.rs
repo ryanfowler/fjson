@@ -681,6 +681,14 @@ mod tests {
             "}".repeat(depth + 1)
         );
         assert_eq!(parse(&err_objects), Err(Error::RecursionLimitExceeded));
+
+        // Mixed array/object nesting at depth 128 succeeds and depth 129 fails
+        let pairs = depth / 2;
+        let ok_mixed = format!("{}{}{}", "[{\"a\":".repeat(pairs), "1", "}]".repeat(pairs));
+        assert!(parse(&ok_mixed).is_ok());
+
+        let err_mixed = format!("[{ok_mixed}]");
+        assert_eq!(parse(&err_mixed), Err(Error::RecursionLimitExceeded));
     }
 
     #[test]

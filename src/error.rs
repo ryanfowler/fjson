@@ -42,7 +42,8 @@ impl Error {
     ///
     /// `line` is 1-based (counting `\n` line breaks, supporting both LF and
     /// CRLF) and `column` is 1-based in Unicode scalar values (`char`s) on that
-    /// line.
+    /// line. An offset equal to `input.len()` is accepted and returns the
+    /// past-the-end `(line, column)` position.
     ///
     /// Returns `None` for [`Error::RecursionLimitExceeded`],
     /// [`Error::UnexpectedEOF`], [`Error::Write`], or if the error's byte index
@@ -249,6 +250,32 @@ mod tests {
         assert_eq!(
             Error::UnexpectedToken(1..2, TokenType::String).line_col(input),
             None
+        );
+    }
+
+    #[test]
+    fn test_line_col_eof_offset_and_bare_cr() {
+        // offset == input.len() returns the past-the-end (line, col)
+        assert_eq!(
+            Error::UnexpectedCharacter(0, 'x').line_col(""),
+            Some((1, 1))
+        );
+        let input = "abc\ndef";
+        assert_eq!(
+            Error::UnexpectedToken(input.len()..input.len(), TokenType::String).line_col(input),
+            Some((2, 4))
+        );
+        let trailing_nl = "abc\n";
+        assert_eq!(
+            Error::UnexpectedCharacter(trailing_nl.len(), 'x').line_col(trailing_nl),
+            Some((2, 1))
+        );
+
+        // Bare '\r' (without '\n') does not start a new line
+        let bare_cr = "a\rb";
+        assert_eq!(
+            Error::UnexpectedCharacter(2, 'b').line_col(bare_cr),
+            Some((1, 3))
         );
     }
 }
