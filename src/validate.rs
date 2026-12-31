@@ -1,13 +1,14 @@
 //! Validate JSON(C) without creating an AST.
 
-use std::iter::Peekable;
+use std::{
+    collections::VecDeque,
+    iter::{FusedIterator, Peekable},
+};
 
 use crate::{
     scanner::{Event, ScanResult, Token},
     Error,
 };
-
-use arrayvec::ArrayVec;
 
 const MAX_RECURSION: usize = 129; // 128 + 1 for the root value itself.
 
@@ -23,21 +24,21 @@ pub trait ValidateIter<'a>: Iterator<Item = ScanResult<'a>> {
 
 impl<'a, I: Iterator<Item = ScanResult<'a>>> ValidateIter<'a> for I {}
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum State {
     Array(ArrayState),
     Object(ObjectState),
     Value,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum ArrayState {
     Start,
     Value,
     Comma,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum ObjectState {
     Start,
     Key,
@@ -46,12 +47,62 @@ enum ObjectState {
     Comma,
 }
 
+struct Stack {
+    data: [State; MAX_RECURSION],
+    len: usize,
+}
+
+impl Stack {
+    fn new() -> Self {
+        Self {
+            data: [State::Value; MAX_RECURSION],
+            len: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn last(&self) -> Option<&State> {
+        self.len.checked_sub(1).map(|i| &self.data[i])
+    }
+
+    fn last_mut(&mut self) -> Option<&mut State> {
+        self.len.checked_sub(1).map(|i| &mut self.data[i])
+    }
+
+    fn try_push(&mut self, state: State) -> Result<(), Error> {
+        if self.len < MAX_RECURSION {
+            self.data[self.len] = state;
+            self.len += 1;
+            Ok(())
+        } else {
+            Err(Error::RecursionLimitExceeded)
+        }
+    }
+
+    fn pop(&mut self) -> Option<State> {
+        if self.len > 0 {
+            self.len -= 1;
+            Some(self.data[self.len])
+        } else {
+            None
+        }
+    }
+}
+
 /// Validate an `Iterator` of [ScanResult]s without building an AST
 /// [crate::ast::Root] struct.
+///
+/// Trailing commas in arrays and objects are accepted and stripped from the
+/// yielded token stream. Comments and newlines following a comma (including a
+/// stripped trailing comma) are preserved in order.
 pub struct Validate<'a, I: Iterator<Item = ScanResult<'a>>> {
     iter: Peekable<I>,
-    has_error: bool,
-    stack: ArrayVec<State, MAX_RECURSION>,
+    done: bool,
+    stack: Stack,
+    buffered: VecDeque<Event<'a>>,
 }
 
 impl<'a, I> Iterator for Validate<'a, I>
@@ -61,19 +112,24 @@ where
     type Item = ScanResult<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.has_error {
+        if self.done {
             return None;
         }
         match self.next_option() {
             Some(Ok(event)) => Some(Ok(event)),
             Some(Err(err)) => {
-                self.has_error = true;
+                self.done = true;
                 Some(Err(err))
             }
-            None => None,
+            None => {
+                self.done = true;
+                None
+            }
         }
     }
 }
+
+impl<'a, I> FusedIterator for Validate<'a, I> where I: Iterator<Item = ScanResult<'a>> {}
 
 impl<'a, I> Validate<'a, I>
 where
@@ -83,8 +139,9 @@ where
     pub fn new(iter: I) -> Self {
         Self {
             iter: iter.peekable(),
-            has_error: false,
-            stack: ArrayVec::new(),
+            done: false,
+            stack: Stack::new(),
+            buffered: VecDeque::new(),
         }
     }
 
@@ -101,14 +158,15 @@ where
                 }
                 _ => Some(Err(Error::UnexpectedEOF)),
             },
-            Err(err) => {
-                self.has_error = true;
-                Some(Err(err))
-            }
+            Err(err) => Some(Err(err)),
         }
     }
 
     fn get_next(&mut self) -> Result<Option<Event<'a>>, Error> {
+        if let Some(event) = self.buffered.pop_front() {
+            return Ok(Some(event));
+        }
+
         if let Some(event) = self.next_event()? {
             match event.token {
                 Token::ObjectStart => {
@@ -123,7 +181,7 @@ where
                         _ => return Err(event.into()),
                     };
                     self.set_last_state(state);
-                    self.push_to_stack(State::Object(ObjectState::Start))?;
+                    self.stack.try_push(State::Object(ObjectState::Start))?;
                 }
                 Token::ObjectEnd => {
                     if !matches!(
@@ -150,7 +208,7 @@ where
                         _ => return Err(event.into()),
                     };
                     self.set_last_state(state);
-                    self.push_to_stack(State::Array(ArrayState::Start))?;
+                    self.stack.try_push(State::Array(ArrayState::Start))?;
                 }
                 Token::ArrayEnd => {
                     if !matches!(
@@ -166,18 +224,18 @@ where
                     self.stack.pop();
                 }
                 Token::Comma => {
-                    let next = match self.stack.last() {
+                    let (next, expected_closer) = match self.stack.last() {
                         Some(State::Object(ObjectState::Value)) => {
-                            State::Object(ObjectState::Comma)
+                            (State::Object(ObjectState::Comma), Token::ObjectEnd)
                         }
-                        Some(State::Array(ArrayState::Value)) => State::Array(ArrayState::Comma),
+                        Some(State::Array(ArrayState::Value)) => {
+                            (State::Array(ArrayState::Comma), Token::ArrayEnd)
+                        }
                         _ => return Err(event.into()),
                     };
                     self.set_last_state(next);
-                    if let Some(event) = self.peek_next()? {
-                        if matches!(event.token, Token::ArrayEnd | Token::ObjectEnd) {
-                            return self.get_next();
-                        }
+                    if self.is_trailing_comma(&expected_closer) {
+                        return self.get_next();
                     }
                 }
                 Token::Colon => match self.stack.last_mut() {
@@ -213,43 +271,36 @@ where
                 State::Object(ObjectState::Colon) => *state = State::Object(ObjectState::Value),
                 _ => return Err(event.into()),
             },
-            None => self.push_to_stack(State::Value)?,
+            None => self.stack.try_push(State::Value)?,
         }
         Ok(())
-    }
-
-    fn push_to_stack(&mut self, typ: State) -> Result<(), Error> {
-        if self.stack.try_push(typ).is_ok() {
-            Ok(())
-        } else {
-            Err(Error::RecursionLimitExceeded)
-        }
     }
 
     fn set_last_state(&mut self, typ: State) {
         if let Some(state) = self.stack.last_mut() {
             *state = typ;
         } else {
-            self.stack.push(typ);
+            let _ = self.stack.try_push(typ);
         }
     }
 
-    fn peek_next(&mut self) -> Result<Option<Event<'a>>, Error> {
+    fn is_trailing_comma(&mut self, expected_closer: &Token<'_>) -> bool {
         loop {
-            let event = match self.iter.peek() {
-                Some(result) => match result {
-                    Ok(event) => event,
-                    Err(err) => return Err(err.clone()),
-                },
-                None => return Ok(None),
-            };
-            if !matches!(
-                event.token,
-                Token::LineComment(_) | Token::BlockComment(_) | Token::Newline
-            ) {
-                return Ok(Some(event.clone()));
+            match self.iter.peek() {
+                Some(Ok(event)) => {
+                    if matches!(
+                        event.token,
+                        Token::LineComment(_) | Token::BlockComment(_) | Token::Newline
+                    ) {
+                        if let Some(Ok(event)) = self.iter.next() {
+                            self.buffered.push_back(event);
+                        }
+                    } else {
+                        return event.token == *expected_closer;
+                    }
+                }
+                Some(Err(_)) | None => return false,
             }
-            self.next_event()?;
         }
     }
 
@@ -266,6 +317,12 @@ where
 mod tests {
     use super::*;
     use crate::scanner::{Event, Scanner, Token};
+
+    fn collect_tokens(input: &str) -> Result<Vec<Token<'_>>, Error> {
+        Validate::new(Scanner::new(input))
+            .map(|res| res.map(|e| e.token))
+            .collect()
+    }
 
     #[test]
     fn test_validate() {
@@ -304,5 +361,202 @@ mod tests {
         let iter = Validate::new(Scanner::new(input));
         let result: Result<Vec<_>, _> = iter.collect();
         assert_eq!(result, Err(crate::Error::UnexpectedEOF));
+    }
+
+    #[test]
+    fn test_fused_after_eof() {
+        let mut iter = Validate::new(Scanner::new("true"));
+        assert!(matches!(
+            iter.next(),
+            Some(Ok(Event {
+                token: Token::Bool(true),
+                ..
+            }))
+        ));
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn test_fused_after_error() {
+        let mut iter = Validate::new(Scanner::new("[1, }"));
+        assert!(matches!(iter.next(), Some(Ok(_)))); // [
+        assert!(matches!(iter.next(), Some(Ok(_)))); // 1
+        assert!(matches!(
+            iter.next(),
+            Some(Ok(Event {
+                token: Token::Comma,
+                ..
+            }))
+        )); // ,
+        assert!(matches!(iter.next(), Some(Err(_)))); // unexpected }
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn test_comments_and_newlines_after_non_trailing_comma() {
+        let tokens = collect_tokens("[1, // c\n 2]").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::ArrayStart,
+                Token::Number("1"),
+                Token::Comma,
+                Token::LineComment(" c"),
+                Token::Newline,
+                Token::Number("2"),
+                Token::ArrayEnd,
+            ]
+        );
+
+        let tokens = collect_tokens(r#"{"a": 1, /* c */ "b": 2}"#).unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::ObjectStart,
+                Token::String("a"),
+                Token::Colon,
+                Token::Number("1"),
+                Token::Comma,
+                Token::BlockComment(" c "),
+                Token::String("b"),
+                Token::Colon,
+                Token::Number("2"),
+                Token::ObjectEnd,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_comments_and_newlines_after_trailing_comma() {
+        let tokens = collect_tokens("[1, // c\n]").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::ArrayStart,
+                Token::Number("1"),
+                Token::LineComment(" c"),
+                Token::Newline,
+                Token::ArrayEnd,
+            ]
+        );
+
+        let tokens = collect_tokens(r#"{"a": 1, /* c */ }"#).unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::ObjectStart,
+                Token::String("a"),
+                Token::Colon,
+                Token::Number("1"),
+                Token::BlockComment(" c "),
+                Token::ObjectEnd,
+            ]
+        );
+
+        let tokens = collect_tokens("[{\"a\": 1, // c1\n}, // c2\n]").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::ArrayStart,
+                Token::ObjectStart,
+                Token::String("a"),
+                Token::Colon,
+                Token::Number("1"),
+                Token::LineComment(" c1"),
+                Token::Newline,
+                Token::ObjectEnd,
+                Token::LineComment(" c2"),
+                Token::Newline,
+                Token::ArrayEnd,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_eof_and_consecutive_commas_after_comment() {
+        assert_eq!(collect_tokens("[1, // c\n"), Err(Error::UnexpectedEOF));
+        assert!(matches!(
+            collect_tokens("[1, // c\n , 2]"),
+            Err(Error::UnexpectedToken { .. })
+        ));
+    }
+
+    #[test]
+    fn test_invalid_tokens_after_trailing_comma() {
+        assert!(matches!(
+            collect_tokens("[1, }"),
+            Err(Error::UnexpectedToken { .. })
+        ));
+        assert!(matches!(
+            collect_tokens(r#"{"a": 1, ]"#),
+            Err(Error::UnexpectedToken { .. })
+        ));
+        assert!(matches!(
+            collect_tokens(r#"{"a": 1, /* c */ ]"#),
+            Err(Error::UnexpectedToken { .. })
+        ));
+    }
+
+    #[test]
+    fn test_scanner_error_after_comma_is_preserved() {
+        let err = collect_tokens("[1, // c\n @").unwrap_err();
+        assert_eq!(err, Error::UnexpectedCharacter(10, '@'));
+
+        let err = collect_tokens("[1, /* unterminated").unwrap_err();
+        assert_eq!(err, Error::UnexpectedEOF);
+    }
+
+    #[test]
+    fn test_trailing_tokens_after_root_value() {
+        assert!(matches!(
+            collect_tokens("{} {}"),
+            Err(Error::UnexpectedToken { .. })
+        ));
+        assert!(matches!(
+            collect_tokens("1 2"),
+            Err(Error::UnexpectedToken { .. })
+        ));
+    }
+
+    #[test]
+    fn test_empty_and_comment_only_input() {
+        assert_eq!(collect_tokens(""), Err(Error::UnexpectedEOF));
+        assert_eq!(collect_tokens("   \n\t  "), Err(Error::UnexpectedEOF));
+        assert_eq!(
+            collect_tokens("// just a comment\n/* and another */"),
+            Err(Error::UnexpectedEOF)
+        );
+    }
+
+    #[test]
+    fn test_recursion_limit_boundary() {
+        let ok_arrays = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        assert!(collect_tokens(&ok_arrays).is_ok());
+
+        let too_deep_arrays = format!("{}{}", "[".repeat(129), "]".repeat(129));
+        assert_eq!(
+            collect_tokens(&too_deep_arrays),
+            Err(Error::RecursionLimitExceeded)
+        );
+
+        let ok_objects = format!(
+            "{}{}",
+            r#"{"a":"#.repeat(127),
+            "{}".to_owned() + &"}".repeat(127)
+        );
+        assert!(collect_tokens(&ok_objects).is_ok());
+
+        let too_deep_objects = format!(
+            "{}{}",
+            r#"{"a":"#.repeat(128),
+            "{}".to_owned() + &"}".repeat(128)
+        );
+        assert_eq!(
+            collect_tokens(&too_deep_objects),
+            Err(Error::RecursionLimitExceeded)
+        );
     }
 }
