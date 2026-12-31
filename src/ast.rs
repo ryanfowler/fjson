@@ -7,7 +7,7 @@ use crate::scanner::{Event, ScanResult, Scanner, Token};
 
 /// Root represents the root JSON value. It may include `Metadata` above and
 /// below the actual value.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Root<'a> {
     pub meta_above: Vec<Metadata<'a>>,
     pub value: Value<'a>,
@@ -16,17 +16,20 @@ pub struct Root<'a> {
 
 /// Value represents a JSON value. The `comments` field includes any comments
 /// located on the same line as the value.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Value<'a> {
     pub token: ValueToken<'a>,
     pub comments: Vec<Comment<'a>>,
 }
 
 /// ValueToken represents the JSON "token" of a `Value`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValueToken<'a> {
     Object(Vec<ObjectValue<'a>>),
     Array(Vec<ArrayValue<'a>>),
+    /// The raw, un-unescaped interior slice of a JSON string (without the
+    /// surrounding `"` quotes). Escape sequences are preserved verbatim as they
+    /// appear in the input.
     String(&'a str),
     Number(&'a str),
     Bool(bool),
@@ -34,28 +37,28 @@ pub enum ValueToken<'a> {
 }
 
 /// ArrayValue represents the possible values inside of a JSON array.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArrayValue<'a> {
     Metadata(Metadata<'a>),
     ArrayVal(Value<'a>),
 }
 
 /// ObjectValue represents the possible values inside of a JSON object.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjectValue<'a> {
     Metadata(Metadata<'a>),
     KeyVal(&'a str, Value<'a>),
 }
 
 /// Metadata represents non-JSON values such as `Comment`s and `Newline`s.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Metadata<'a> {
     Comment(Comment<'a>),
     Newline,
 }
 
 /// Comment represents a C-style comment.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Comment<'a> {
     Line(&'a str),
     Block(&'a str),
@@ -75,7 +78,7 @@ where
     I: Iterator<Item = ScanResult<'a>>,
 {
     let mut s = iter.peekable();
-    parse_newlines(&mut s)?;
+    skip_newlines(&mut s)?;
     let mut meta_above = Vec::new();
     while let Some(meta) = parse_metadata(&mut s)? {
         meta_above.push(meta);
@@ -126,18 +129,16 @@ where
 {
     let typ = match event.token {
         Token::ObjectStart => {
-            let remaining_depth = remaining_depth - 1;
             if remaining_depth == 0 {
                 return Err(Error::RecursionLimitExceeded);
             }
-            parse_object(s, remaining_depth)?
+            parse_object(s, remaining_depth - 1)?
         }
         Token::ArrayStart => {
-            let remaining_depth = remaining_depth - 1;
             if remaining_depth == 0 {
                 return Err(Error::RecursionLimitExceeded);
             }
-            parse_array(s, remaining_depth)?
+            parse_array(s, remaining_depth - 1)?
         }
         Token::Null => ValueToken::Null,
         Token::String(v) => ValueToken::String(v),
@@ -321,23 +322,6 @@ where
     Ok(ValueToken::Array(vals))
 }
 
-fn parse_newlines<'a, I>(s: &mut Peekable<I>) -> Result<usize, Error>
-where
-    I: Iterator<Item = ScanResult<'a>>,
-{
-    let mut newlines = 0;
-    while let Some(event) = peek_event(s)? {
-        match event.token {
-            Token::Newline => {
-                skip_event(s)?;
-                newlines += 1;
-            }
-            _ => break,
-        }
-    }
-    Ok(newlines)
-}
-
 fn parse_sameline_comments<'a, I>(s: &mut Peekable<I>) -> Result<Vec<Comment<'a>>, Error>
 where
     I: Iterator<Item = ScanResult<'a>>,
@@ -375,7 +359,7 @@ where
             }
             Token::Newline => {
                 skip_event(s)?;
-                if parse_newlines(s)? > 0 {
+                if skip_newlines(s)? > 0 {
                     return Ok(Some(Metadata::Newline));
                 }
             }
@@ -613,5 +597,128 @@ mod tests {
 
         let root = parse(input).expect("unexpected parsing error");
         assert_eq!(root, expected);
+    }
+
+    #[test]
+    fn test_strip_metadata() {
+        let input = r#"
+// Above comment
+
+{
+  // Object comment
+  "a": [
+    // Array comment
+
+    1, // Inline array comment
+    {"nested": true} // Nested object comment
+  ], // Array inline comment
+  "b": "val" // Value comment
+} // Root inline comment
+
+// Below comment
+"#;
+        let mut root = parse(input).expect("unexpected parsing error");
+        strip_metadata(&mut root);
+
+        let expected = Root {
+            meta_above: vec![],
+            value: Value {
+                token: ValueToken::Object(vec![
+                    ObjectValue::KeyVal(
+                        "a",
+                        Value {
+                            token: ValueToken::Array(vec![
+                                ArrayValue::ArrayVal(Value {
+                                    token: ValueToken::Number("1"),
+                                    comments: vec![],
+                                }),
+                                ArrayValue::ArrayVal(Value {
+                                    token: ValueToken::Object(vec![ObjectValue::KeyVal(
+                                        "nested",
+                                        Value {
+                                            token: ValueToken::Bool(true),
+                                            comments: vec![],
+                                        },
+                                    )]),
+                                    comments: vec![],
+                                }),
+                            ]),
+                            comments: vec![],
+                        },
+                    ),
+                    ObjectValue::KeyVal(
+                        "b",
+                        Value {
+                            token: ValueToken::String("val"),
+                            comments: vec![],
+                        },
+                    ),
+                ]),
+                comments: vec![],
+            },
+            meta_below: vec![],
+        };
+        assert_eq!(root, expected);
+    }
+
+    #[test]
+    fn test_recursion_limit_boundary() {
+        let depth = usize::from(RECURSION_LIMIT);
+
+        let ok_arrays = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(parse(&ok_arrays).is_ok());
+
+        let err_arrays = format!("{}{}", "[".repeat(depth + 1), "]".repeat(depth + 1));
+        assert_eq!(parse(&err_arrays), Err(Error::RecursionLimitExceeded));
+
+        let ok_objects = format!("{}{}{}", "{\"a\":".repeat(depth), "1", "}".repeat(depth));
+        assert!(parse(&ok_objects).is_ok());
+
+        let err_objects = format!(
+            "{}{}{}",
+            "{\"a\":".repeat(depth + 1),
+            "1",
+            "}".repeat(depth + 1)
+        );
+        assert_eq!(parse(&err_objects), Err(Error::RecursionLimitExceeded));
+    }
+
+    #[test]
+    fn test_parse_errors() {
+        use crate::error::TokenType;
+
+        // Trailing tokens after root
+        assert_eq!(
+            parse("true false"),
+            Err(Error::UnexpectedToken(5..10, TokenType::Bool))
+        );
+        assert_eq!(
+            parse("{} []"),
+            Err(Error::UnexpectedToken(3..4, TokenType::ArrayStart))
+        );
+
+        // Missing colon in object
+        assert_eq!(
+            parse(r#"{"a" 1}"#),
+            Err(Error::UnexpectedToken(5..6, TokenType::Number))
+        );
+
+        // Double comma in array and object
+        assert_eq!(
+            parse("[1,, 2]"),
+            Err(Error::UnexpectedToken(3..4, TokenType::Comma))
+        );
+        assert_eq!(
+            parse(r#"{"a": 1,, "b": 2}"#),
+            Err(Error::UnexpectedToken(8..9, TokenType::Comma))
+        );
+
+        // Empty input
+        assert_eq!(parse(""), Err(Error::UnexpectedEOF));
+        assert_eq!(parse("   \n\t  "), Err(Error::UnexpectedEOF));
+
+        // Comment-only input
+        assert_eq!(parse("// just a comment\n"), Err(Error::UnexpectedEOF));
+        assert_eq!(parse("/* block comment */"), Err(Error::UnexpectedEOF));
     }
 }
