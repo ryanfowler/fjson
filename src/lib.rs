@@ -159,6 +159,7 @@ pub mod validate;
 use std::fmt::Write;
 
 pub use error::Error;
+pub use format::Options;
 use scanner::Scanner;
 
 /// Parses and formats JSON with C-style comments and trailing commas.
@@ -166,8 +167,16 @@ use scanner::Scanner;
 /// The output is formatted according to the default options and is intended for
 /// consumption by humans.
 pub fn to_jsonc(input: &str) -> Result<String, Error> {
+    to_jsonc_opts(input, &Options::default())
+}
+
+/// Parses and formats JSON with C-style comments and trailing commas using the
+/// provided formatting options.
+///
+/// The output is intended for consumption by humans.
+pub fn to_jsonc_opts(input: &str, opts: &Options) -> Result<String, Error> {
     let mut out = String::with_capacity(input.len() + 128);
-    to_jsonc_writer(&mut out, input)?;
+    to_jsonc_writer_opts(&mut out, input, opts)?;
     Ok(out)
 }
 
@@ -177,8 +186,16 @@ pub fn to_jsonc(input: &str) -> Result<String, Error> {
 /// The output is formatted according to the default options and is intended for
 /// consumption by humans.
 pub fn to_jsonc_writer<W: Write>(w: &mut W, input: &str) -> Result<(), Error> {
+    to_jsonc_writer_opts(w, input, &Options::default())
+}
+
+/// Parses and formats JSON with C-style comments and trailing commas to the
+/// provided writer using the provided formatting options.
+///
+/// The output is intended for consumption by humans.
+pub fn to_jsonc_writer_opts<W: Write>(w: &mut W, input: &str, opts: &Options) -> Result<(), Error> {
     let root = ast::parse(input)?;
-    format::write_jsonc(w, &root)?;
+    format::write_jsonc_opts(w, &root, opts)?;
     Ok(())
 }
 
@@ -187,8 +204,16 @@ pub fn to_jsonc_writer<W: Write>(w: &mut W, input: &str) -> Result<(), Error> {
 /// All comments and whitespace are stripped from the input and is formatted
 /// according to the default options.
 pub fn to_json(input: &str) -> Result<String, Error> {
+    to_json_opts(input, &Options::default())
+}
+
+/// Parses JSONC and formats the output into "pretty" printed JSON using the
+/// provided formatting options.
+///
+/// All comments and whitespace are stripped from the input.
+pub fn to_json_opts(input: &str, opts: &Options) -> Result<String, Error> {
     let mut out = String::with_capacity(input.len() + 128);
-    to_json_writer(&mut out, input)?;
+    to_json_writer_opts(&mut out, input, opts)?;
     Ok(out)
 }
 
@@ -198,8 +223,16 @@ pub fn to_json(input: &str) -> Result<String, Error> {
 /// All comments and whitespace are stripped from the input and is formatted
 /// according to the default options.
 pub fn to_json_writer<W: Write>(w: &mut W, input: &str) -> Result<(), Error> {
+    to_json_writer_opts(w, input, &Options::default())
+}
+
+/// Parses JSONC and formats the output into "pretty" printed JSON to the
+/// provided writer using the provided formatting options.
+///
+/// All comments and whitespace are stripped from the input.
+pub fn to_json_writer_opts<W: Write>(w: &mut W, input: &str, opts: &Options) -> Result<(), Error> {
     let root = ast::parse_iter(Scanner::new(input).without_metadata())?;
-    format::write_jsonc(w, &root)?;
+    format::write_jsonc_opts(w, &root, opts)?;
     Ok(())
 }
 
@@ -328,6 +361,59 @@ mod tests {
         assert_eq!(&out, expected);
         let out2 = to_json_compact(&out).unwrap();
         assert_eq!(&out2, &out);
+        let _: serde_json::Value = serde_json::from_str(&out).expect("unable to parse json output");
+    }
+
+    #[test]
+    fn test_to_jsonc_opts_and_writer() {
+        let input = r#"// Header
+{"a": 1, "b": [1, 2, 3], "c": {"x": 1, "y": 2}}"#;
+        let opts = Options::default()
+            .with_indent("    ")
+            .with_max_object_pairs_per_line(2)
+            .with_max_array_values_per_line(2);
+
+        let expected = r#"// Header
+{
+    "a": 1,
+    "b": [
+        1,
+        2,
+        3
+    ],
+    "c": { "x": 1, "y": 2 }
+}
+"#;
+        let out = to_jsonc_opts(input, &opts).unwrap();
+        assert_eq!(out, expected);
+
+        let mut writer_out = String::new();
+        to_jsonc_writer_opts(&mut writer_out, input, &opts).unwrap();
+        assert_eq!(writer_out, expected);
+    }
+
+    #[test]
+    fn test_to_json_opts_and_writer() {
+        let input = r#"// Header
+{
+    // comment
+    "a": 1,
+    "b": [1, 2, 3],
+    "c": {"x": 1, "y": 2},
+}"#;
+        let opts = Options::default()
+            .with_indent("\t")
+            .with_max_object_pairs_per_line(2)
+            .with_max_array_values_per_line(2);
+
+        let expected = "{\n\t\"a\": 1,\n\t\"b\": [\n\t\t1,\n\t\t2,\n\t\t3\n\t],\n\t\"c\": { \"x\": 1, \"y\": 2 }\n}\n";
+        let out = to_json_opts(input, &opts).unwrap();
+        assert_eq!(out, expected);
+
+        let mut writer_out = String::new();
+        to_json_writer_opts(&mut writer_out, input, &opts).unwrap();
+        assert_eq!(writer_out, expected);
+
         let _: serde_json::Value = serde_json::from_str(&out).expect("unable to parse json output");
     }
 }
